@@ -42,7 +42,7 @@ function RootNavigation() {
   useEffect(() => {
     if (isLoading) return;
 
-    const inAuthGroup = segments[0] === "(admin)";
+    const inAuthGroup = segments[0] === "(admin)" || segments[0] === "transaksi";
 
     if (isAuthenticated && !inAuthGroup) {
       router.replace("/(admin)/home");
@@ -81,6 +81,15 @@ function RootNavigation() {
         }}
       />
       <Stack.Screen name="(admin)/dompet" options={{ title: "Dompet" }} />
+      <Stack.Screen
+        name="transaksi/form"
+        options={{
+          title: "Form Transaksi",
+          headerShadowVisible: false,
+          headerStyle: { backgroundColor: "#F5F6FA" },
+          headerTintColor: "#111827",
+        }}
+      />
       <Stack.Screen
         name="(admin)/profile/index"
         options={{ headerShown: false }}
