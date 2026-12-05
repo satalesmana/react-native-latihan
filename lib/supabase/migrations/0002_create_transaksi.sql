@@ -10,7 +10,7 @@ create extension if not exists pgcrypto;
 create table if not exists public.transaksi (
     id             uuid primary key default gen_random_uuid(),
     user_id        uuid references auth.users (id) on delete set null,
-    dompet_id      uuid not null references public.dompet (id) on delete cascade,
+    dompet_id      integer not null references public.dompet (id) on delete cascade,
     type           text not null check (type in ('in', 'out')),
     amount         numeric(18, 0) not null check (amount > 0),
     method         text not null,

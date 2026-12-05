@@ -27,6 +27,13 @@
     "plugins": [
       "expo-router",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Izinkan aplikasi mengakses galeri foto untuk memilih bukti transaksi atau struk.",
+          "cameraPermission": "Izinkan aplikasi menggunakan kamera untuk memfoto struk transaksi."
+        }
+      ],
+      [
         "expo-splash-screen",
         {
           "backgroundColor": "#208AEF",
