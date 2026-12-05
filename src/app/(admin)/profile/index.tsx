@@ -84,7 +84,7 @@ export default function AdminProfileScreen() {
 
     return (
         <View style={styles.screen}>
-            <StatusBar barStyle="light-content" backgroundColor="#1F41BB" />
+            <StatusBar barStyle="light-content" />
 
             {/* Area Header dengan Background #1F41BB */}
             <View style={[styles.headerArea, { paddingTop: Math.max(insets.top, 16) }]}>
