@@ -1,6 +1,8 @@
 import { LoadingUi } from '@/components';
 import { useAppSelector } from '@/store/hooks';
 import { Feather, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -17,6 +19,13 @@ import {
     View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+    formatFileSize,
+    ReceiptFile,
+    removeReceipt,
+    toReceiptFile,
+    uploadReceipt,
+} from '../../../lib/receiptUpload';
 import { supabase } from '../../../lib/supabase';
 
 type TransactionKind = 'in' | 'out';
@@ -34,13 +43,6 @@ interface PaymentChannel {
     label: string;
     category: string;
     icon: keyof typeof Ionicons.glyphMap;
-}
-
-interface ReceiptAttachment {
-    name: string;
-    sizeLabel: string;
-    source: 'camera' | 'gallery' | 'ocr';
-    uploadedAt: string;
 }
 
 const PAYMENT_CHANNELS: PaymentChannel[] = [
@@ -105,7 +107,7 @@ export default function TransaksiFormScreen() {
     const [selectedChannel, setSelectedChannel] = useState<PaymentChannel>(PAYMENT_CHANNELS[0]);
     const [transactionDate, setTransactionDate] = useState<Date>(() => new Date());
     const [note, setNote] = useState<string>('');
-    const [receipt, setReceipt] = useState<ReceiptAttachment | null>(null);
+    const [receipt, setReceipt] = useState<ReceiptFile | null>(null);
 
     const [loading, setLoading] = useState(false);
     const [walletModalVisible, setWalletModalVisible] = useState(false);
@@ -175,38 +177,56 @@ export default function TransaksiFormScreen() {
         setAmountDigits('');
     };
 
-    const handleAttachReceipt = (source: 'camera' | 'gallery' | 'ocr') => {
-        const now = new Date();
-        const hh = String(now.getHours()).padStart(2, '0');
-        const mm = String(now.getMinutes()).padStart(2, '0');
-        const monthLabel = MONTH_NAMES[now.getMonth()].toLowerCase();
-
-        const attachment: ReceiptAttachment = {
-            name:
+    const handleAttachReceipt = async (source: 'camera' | 'gallery') => {
+        try {
+            const permission =
                 source === 'camera'
-                    ? `struk_pembayaran_${monthLabel}_${hh}${mm}.jpg`
-                    : source === 'gallery'
-                      ? `galeri_struk_${monthLabel}_${hh}${mm}.png`
-                      : `struk_ocr_${monthLabel}_${hh}${mm}.jpg`,
-            sizeLabel: source === 'gallery' ? '620 KB • Terunggah' : '840 KB • Terunggah',
-            source,
-            uploadedAt: `${hh}:${mm}`,
-        };
+                    ? await ImagePicker.requestCameraPermissionsAsync()
+                    : await ImagePicker.requestMediaLibraryPermissionsAsync();
 
-        setReceipt(attachment);
+            if (!permission.granted) {
+                Alert.alert(
+                    'Izin Diperlukan',
+                    source === 'camera'
+                        ? 'Izinkan akses kamera di pengaturan HP untuk memfoto struk.'
+                        : 'Izinkan akses galeri foto di pengaturan HP untuk memilih struk.'
+                );
+                return;
+            }
 
-        if (source === 'ocr') {
-            if (!amountDigits) {
-                setAmountDigits('400000');
-            }
-            if (!note.trim()) {
-                setNote('Belanja bulanan supermarket');
-            }
-            Alert.alert(
-                'Smart OCR Aktif',
-                'Struk berhasil dipindai dan data nominal/catatan telah disesuaikan secara otomatis.'
-            );
+            const options: ImagePicker.ImagePickerOptions = {
+                mediaTypes: ['images'],
+                // kompres agar ukuran file kecil dan tetap terbaca
+                quality: 0.7,
+            };
+
+            const result =
+                source === 'camera'
+                    ? await ImagePicker.launchCameraAsync(options)
+                    : await ImagePicker.launchImageLibraryAsync(options);
+
+            if (result.canceled || !result.assets?.length) return;
+
+            setReceipt(toReceiptFile(result.assets[0], source));
+        } catch (error: any) {
+            console.log('[handleAttachReceipt]', error);
+            Alert.alert('Gagal Melampirkan Struk', error?.message || 'Terjadi kesalahan saat memilih gambar.');
         }
+    };
+
+    const handlePickReceiptSource = () => {
+        Alert.alert('Lampirkan Struk', 'Ambil struk dari mana?', [
+            { text: 'Kamera', onPress: () => handleAttachReceipt('camera') },
+            { text: 'Galeri', onPress: () => handleAttachReceipt('gallery') },
+            { text: 'Batal', style: 'cancel' },
+        ]);
+    };
+
+    const handleRemoveReceipt = () => {
+        Alert.alert('Hapus Struk', 'Hapus lampiran struk ini?', [
+            { text: 'Batal', style: 'cancel' },
+            { text: 'Hapus', style: 'destructive', onPress: () => setReceipt(null) },
+        ]);
     };
 
     const handleSelectDayOffset = (daysAgo: number) => {
@@ -259,6 +279,14 @@ export default function TransaksiFormScreen() {
                 : Math.max(0, selectedWallet.balance - numericAmount);
 
             if (isRemoteWallet) {
+                if (receipt && !user?.id) {
+                    throw new Error('Sesi login tidak ditemukan. Silakan login ulang untuk mengunggah struk.');
+                }
+
+                // 1. Unggah struk dulu (jika ada) agar path-nya bisa disimpan di transaksi
+                const receiptPath = receipt && user?.id ? await uploadReceipt(user.id, receipt) : null;
+
+                // 2. Simpan transaksi
                 const { error: txError } = await supabase.from('transaksi').insert([
                     {
                         user_id: user?.id ?? null,
@@ -268,23 +296,26 @@ export default function TransaksiFormScreen() {
                         method: selectedChannel.label,
                         note: note.trim() || (isCashIn ? 'Pemasukan Kas' : 'Pengeluaran Kas'),
                         transaction_at: transactionDate.toISOString(),
-                        receipt_name: receipt?.name ?? null,
+                        // path file di bucket "struk", contoh: <user_id>/1733456789-ab12cd.jpg
+                        receipt_name: receiptPath,
                     },
                 ]);
 
-                if (!txError) {
-                    await supabase
-                        .from('dompet')
-                        .update({ balance: nextBalance })
-                        .eq('id', selectedWallet.id);
-                } else {
-                    console.log('Info simpan transaksi:', txError.message);
+                if (txError) {
+                    // jangan tinggalkan file yatim di storage bila transaksi gagal tersimpan
+                    if (receiptPath) await removeReceipt(receiptPath);
+                    throw new Error(`Gagal menyimpan transaksi: ${txError.message}`);
                 }
+
+                await supabase
+                    .from('dompet')
+                    .update({ balance: nextBalance })
+                    .eq('id', selectedWallet.id);
             }
 
             Alert.alert(
                 'Transaksi Berhasil',
-                `${isCashIn ? 'Cash In (Masuk)' : 'Cash Out (Keluar)'} sebesar ${formatRupiah(numericAmount)} melalui ${selectedChannel.label} telah dicatat.`,
+                `${isCashIn ? 'Cash In (Masuk)' : 'Cash Out (Keluar)'} sebesar ${formatRupiah(numericAmount)} melalui ${selectedChannel.label} telah dicatat${receipt ? ' beserta struknya' : ''}.`,
                 [
                     {
                         text: 'OK',
@@ -580,92 +611,118 @@ export default function TransaksiFormScreen() {
                     <View style={styles.cardShadow} className="bg-white rounded-[20px] p-4">
                         <View className="flex-row items-center justify-between mb-3">
                             <View className="flex-row items-center gap-2">
+                                <MaterialCommunityIcons
+                                    name="receipt-text-outline"
+                                    size={20}
+                                    color="#3424CE"
+                                />
                                 <Text className="text-[14px] font-semibold text-[#111827]">
-                                    Bukti Transaksi / Struk
+                                    Bukti Pembayaran / Struk
                                 </Text>
-                                <View className="bg-[#ECEEF8] px-2.5 py-0.5 rounded-full">
-                                    <Text className="text-[11px] font-semibold text-[#4B5563]">
-                                        Opsional
-                                    </Text>
-                                </View>
                             </View>
-
-                            <TouchableOpacity
-                                onPress={() => handleAttachReceipt('ocr')}
-                                className="flex-row items-center gap-1"
-                                activeOpacity={0.7}
-                            >
-                                <Ionicons name="sparkles" size={14} color="#0E7A50" />
-                                <Text className="text-[12px] font-bold text-[#0E7A50]">
-                                    Smart OCR
+                            <View className="bg-[#ECEEF8] px-2.5 py-0.5 rounded-full">
+                                <Text className="text-[11px] font-semibold text-[#4B5563]">
+                                    Opsional
                                 </Text>
-                            </TouchableOpacity>
+                            </View>
                         </View>
 
+                        {/* Area unggah (dashed) */}
+                        <Pressable
+                            onPress={handlePickReceiptSource}
+                            accessibilityRole="button"
+                            accessibilityLabel="Foto struk atau unggah nota"
+                            className="border-2 border-dashed border-[#CBD2E1] rounded-[18px] px-4 py-5 items-center active:opacity-80"
+                        >
+                            <View className="w-14 h-14 rounded-full bg-[#ECEEF8] items-center justify-center">
+                                <MaterialCommunityIcons
+                                    name="file-upload-outline"
+                                    size={26}
+                                    color="#3424CE"
+                                />
+                            </View>
+                            <Text className="mt-3 text-[14.5px] font-bold text-[#111827] text-center">
+                                {receipt ? 'Ketuk untuk mengganti struk' : 'Ketuk untuk foto struk atau unggah nota'}
+                            </Text>
+                            <Text className="mt-1 text-[12px] text-[#6B7280] text-center">
+                                Format JPG atau PNG (Maks. 5 MB)
+                            </Text>
+
+                            <View className="flex-row gap-2.5 mt-4">
+                                <TouchableOpacity
+                                    onPress={() => handleAttachReceipt('camera')}
+                                    activeOpacity={0.75}
+                                    style={styles.softCardShadow}
+                                    className="flex-row items-center gap-2 bg-white rounded-full px-4 py-2.5"
+                                >
+                                    <Feather name="camera" size={16} color="#3424CE" />
+                                    <Text className="text-[13px] font-bold text-[#111827]">Kamera</Text>
+                                </TouchableOpacity>
+
+                                <TouchableOpacity
+                                    onPress={() => handleAttachReceipt('gallery')}
+                                    activeOpacity={0.75}
+                                    style={styles.softCardShadow}
+                                    className="flex-row items-center gap-2 bg-white rounded-full px-4 py-2.5"
+                                >
+                                    <Ionicons name="images-outline" size={16} color="#3424CE" />
+                                    <Text className="text-[13px] font-bold text-[#111827]">
+                                        Pilih dari Galeri
+                                    </Text>
+                                </TouchableOpacity>
+                            </View>
+                        </Pressable>
+
+                        {/* Kartu struk terlampir */}
                         {receipt && (
-                            <View className="bg-[#F2F4FB] rounded-[16px] p-3 flex-row items-center gap-3 mb-3">
-                                <View className="w-11 h-11 rounded-[10px] bg-white border border-slate-200 items-center justify-center shrink-0">
-                                    <MaterialCommunityIcons
-                                        name="receipt-text-outline"
-                                        size={22}
-                                        color="#3424CE"
+                            <View className="mt-3 bg-[#F2F4FB] border border-[#E2E6F0] rounded-[16px] p-3 flex-row items-center gap-3">
+                                <Pressable
+                                    onPress={() => setReceiptPreviewVisible(true)}
+                                    accessibilityLabel="Lihat struk"
+                                    className="w-14 h-14 rounded-[12px] overflow-hidden bg-[#E4E8F7] shrink-0"
+                                >
+                                    <Image
+                                        source={{ uri: receipt.uri }}
+                                        style={{ width: '100%', height: '100%' }}
+                                        contentFit="cover"
                                     />
-                                </View>
+                                </Pressable>
 
                                 <View className="flex-1 min-w-0">
-                                    <Text
-                                        numberOfLines={1}
-                                        className="text-[13.5px] font-bold text-[#111827]"
-                                    >
-                                        {receipt.name}
-                                    </Text>
+                                    <View className="flex-row items-center gap-1.5">
+                                        <Text
+                                            numberOfLines={1}
+                                            className="shrink text-[13.5px] font-bold text-[#111827]"
+                                        >
+                                            {receipt.name}
+                                        </Text>
+                                        <View className="bg-[#DDF5EB] px-2 py-0.5 rounded-full shrink-0">
+                                            <Text className="text-[10.5px] font-bold text-[#0E7A50]">
+                                                Terlampir
+                                            </Text>
+                                        </View>
+                                    </View>
                                     <Text className="text-[11.5px] text-[#6B7280] mt-0.5">
-                                        {receipt.sizeLabel}
+                                        {receipt.size > 0 ? `${formatFileSize(receipt.size)} • ` : ''}Gambar Struk
                                     </Text>
                                 </View>
 
-                                <View className="flex-row items-center gap-3">
-                                    <TouchableOpacity
-                                        onPress={() => setReceiptPreviewVisible(true)}
-                                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                        accessibilityLabel="Lihat struk"
-                                    >
-                                        <Feather name="eye" size={19} color="#4B5563" />
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        onPress={() => setReceipt(null)}
-                                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                        accessibilityLabel="Hapus struk"
-                                    >
-                                        <Feather name="trash-2" size={19} color="#4B5563" />
-                                    </TouchableOpacity>
-                                </View>
+                                <TouchableOpacity
+                                    onPress={() => setReceiptPreviewVisible(true)}
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                    accessibilityLabel="Lihat struk"
+                                >
+                                    <Text className="text-[13px] font-bold text-[#3424CE]">Lihat</Text>
+                                </TouchableOpacity>
+                                <TouchableOpacity
+                                    onPress={handleRemoveReceipt}
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                    accessibilityLabel="Hapus struk"
+                                >
+                                    <Feather name="trash-2" size={19} color="#DC2626" />
+                                </TouchableOpacity>
                             </View>
                         )}
-
-                        <View className="flex-row gap-2.5">
-                            <TouchableOpacity
-                                onPress={() => handleAttachReceipt('camera')}
-                                activeOpacity={0.75}
-                                className="flex-1 flex-row items-center justify-center gap-2 border border-[#E2E6F0] bg-white rounded-[14px] py-3"
-                            >
-                                <Feather name="camera" size={17} color="#3424CE" />
-                                <Text className="text-[13.5px] font-bold text-[#111827]">
-                                    Foto Struk
-                                </Text>
-                            </TouchableOpacity>
-
-                            <TouchableOpacity
-                                onPress={() => handleAttachReceipt('gallery')}
-                                activeOpacity={0.75}
-                                className="flex-1 flex-row items-center justify-center gap-2 border border-[#E2E6F0] bg-white rounded-[14px] py-3"
-                            >
-                                <Ionicons name="images-outline" size={17} color="#3424CE" />
-                                <Text className="text-[13.5px] font-bold text-[#111827]">
-                                    Buka Galeri
-                                </Text>
-                            </TouchableOpacity>
-                        </View>
                     </View>
                 </ScrollView>
 
@@ -938,6 +995,9 @@ export default function TransaksiFormScreen() {
                             </TouchableOpacity>
                         </View>
                     </Pressable>
+                </Pressable>
+            </Modal>
+
             {/* Modal: Preview Struk */}
             <Modal
                 visible={receiptPreviewVisible}
@@ -962,19 +1022,34 @@ export default function TransaksiFormScreen() {
                             </TouchableOpacity>
                         </View>
 
-                        <View className="bg-[#F2F4FB] rounded-2xl p-5 items-center border border-dashed border-slate-300">
-                            <MaterialCommunityIcons
-                                name="receipt-text-check-outline"
-                                size={48}
-                                color="#3828D0"
-                            />
-                            <Text className="text-[14px] font-bold text-[#111827] mt-3 text-center">
+                        <View className="bg-[#F2F4FB] rounded-2xl p-3 items-center border border-slate-200">
+                            {receipt ? (
+                                <Image
+                                    source={{ uri: receipt.uri }}
+                                    style={{
+                                        width: '100%',
+                                        aspectRatio:
+                                            receipt.width && receipt.height
+                                                ? Math.max(receipt.width / receipt.height, 0.5)
+                                                : 3 / 4,
+                                        maxHeight: 380,
+                                        borderRadius: 12,
+                                    }}
+                                    contentFit="contain"
+                                    accessibilityLabel="Foto struk"
+                                />
+                            ) : null}
+                            <Text
+                                numberOfLines={1}
+                                className="text-[13px] font-bold text-[#111827] mt-3 text-center"
+                            >
                                 {receipt?.name}
                             </Text>
-                            <Text className="text-[12px] text-[#6B7280] mt-1">
-                                {receipt?.sizeLabel} • Diunggah pukul {receipt?.uploadedAt}
+                            <Text className="text-[12px] text-[#6B7280] mt-0.5">
+                                {receipt && receipt.size > 0 ? `${formatFileSize(receipt.size)} • ` : ''}
+                                {receipt?.source === 'camera' ? 'Dari Kamera' : 'Dari Galeri'}
                             </Text>
-                            <View className="mt-4 w-full border-t border-slate-300 pt-3 gap-1.5">
+                            <View className="mt-3 w-full border-t border-slate-300 pt-3 gap-1.5">
                                 <View className="flex-row justify-between">
                                     <Text className="text-[12px] text-[#6B7280]">Saluran</Text>
                                     <Text className="text-[12px] font-semibold text-[#111827]">
@@ -999,10 +1074,6 @@ export default function TransaksiFormScreen() {
                     </Pressable>
                 </Pressable>
             </Modal>
-
-                </Pressable>
-            </Modal>
-
 
             {/* Modal: Konfirmasi Transaksi */}
             <Modal
@@ -1065,6 +1136,17 @@ export default function TransaksiFormScreen() {
                                     </Text>
                                 </View>
                             )}
+                            <View className="flex-row justify-between items-center">
+                                <Text className="text-[13px] text-[#6B7280]">Struk</Text>
+                                <Text
+                                    numberOfLines={1}
+                                    className={`text-[13px] font-semibold ${
+                                        receipt ? 'text-[#0E7A50]' : 'text-[#94A3B8]'
+                                    }`}
+                                >
+                                    {receipt ? 'Terlampir • akan diunggah' : 'Tidak ada'}
+                                </Text>
+                            </View>
                             <View className="border-t border-slate-200 pt-3 flex-row justify-between items-center">
                                 <Text className="text-[14px] font-bold text-[#111827]">
                                     Total Nominal
