@@ -27,6 +27,14 @@
     "plugins": [
       "expo-router",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Izinkan $(PRODUCT_NAME) mengakses galeri untuk melampirkan struk transaksi.",
+          "cameraPermission": "Izinkan $(PRODUCT_NAME) mengakses kamera untuk memfoto struk transaksi.",
+          "microphonePermission": false
+        }
+      ],
+      [
         "expo-splash-screen",
         {
           "backgroundColor": "#208AEF",
