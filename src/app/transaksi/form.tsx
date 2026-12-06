@@ -1,10 +1,13 @@
 import { LoadingUi } from '@/components';
 import { useAppSelector } from '@/store/hooks';
 import { Feather, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
     Alert,
+    type AlertButton,
     KeyboardAvoidingView,
     Modal,
     Platform,
@@ -17,6 +20,14 @@ import {
     View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+    buildReceiptAttachment,
+    formatReceiptFileSize,
+    type ReceiptAttachment,
+    type ReceiptSource,
+    removeReceiptFromStorage,
+    uploadReceiptToStorage,
+} from '../../../lib/receiptStorage';
 import { supabase } from '../../../lib/supabase';
 
 type TransactionKind = 'in' | 'out';
@@ -36,11 +47,25 @@ interface PaymentChannel {
     icon: keyof typeof Ionicons.glyphMap;
 }
 
-interface ReceiptAttachment {
-    name: string;
-    sizeLabel: string;
-    source: 'camera' | 'gallery' | 'ocr';
-    uploadedAt: string;
+function notifyAlert(title: string, message: string, buttons?: AlertButton[]) {
+    if (Platform.OS === 'web') {
+        const confirmBtn = buttons?.find((b) => b.style !== 'cancel' && b.onPress);
+        const cancelBtn = buttons?.find((b) => b.style === 'cancel');
+        if (cancelBtn && confirmBtn && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+            if (window.confirm(`${title}\n\n${message}`)) {
+                confirmBtn.onPress?.();
+            } else {
+                cancelBtn.onPress?.();
+            }
+            return;
+        }
+        if (typeof window !== 'undefined' && typeof window.alert === 'function') {
+            window.alert(`${title}\n\n${message}`);
+        }
+        confirmBtn?.onPress?.();
+        return;
+    }
+    Alert.alert(title, message, buttons);
 }
 
 const PAYMENT_CHANNELS: PaymentChannel[] = [
@@ -106,6 +131,7 @@ export default function TransaksiFormScreen() {
     const [transactionDate, setTransactionDate] = useState<Date>(() => new Date());
     const [note, setNote] = useState<string>('');
     const [receipt, setReceipt] = useState<ReceiptAttachment | null>(null);
+    const [pickingReceipt, setPickingReceipt] = useState(false);
 
     const [loading, setLoading] = useState(false);
     const [walletModalVisible, setWalletModalVisible] = useState(false);
@@ -175,38 +201,77 @@ export default function TransaksiFormScreen() {
         setAmountDigits('');
     };
 
-    const handleAttachReceipt = (source: 'camera' | 'gallery' | 'ocr') => {
-        const now = new Date();
-        const hh = String(now.getHours()).padStart(2, '0');
-        const mm = String(now.getMinutes()).padStart(2, '0');
-        const monthLabel = MONTH_NAMES[now.getMonth()].toLowerCase();
+    const handleAttachReceipt = async (source: ReceiptSource) => {
+        if (pickingReceipt) return;
 
-        const attachment: ReceiptAttachment = {
-            name:
-                source === 'camera'
-                    ? `struk_pembayaran_${monthLabel}_${hh}${mm}.jpg`
-                    : source === 'gallery'
-                      ? `galeri_struk_${monthLabel}_${hh}${mm}.png`
-                      : `struk_ocr_${monthLabel}_${hh}${mm}.jpg`,
-            sizeLabel: source === 'gallery' ? '620 KB • Terunggah' : '840 KB • Terunggah',
-            source,
-            uploadedAt: `${hh}:${mm}`,
-        };
+        try {
+            setPickingReceipt(true);
+            const useCamera = source === 'camera';
 
-        setReceipt(attachment);
+            if (Platform.OS !== 'web') {
+                const permission = useCamera
+                    ? await ImagePicker.requestCameraPermissionsAsync()
+                    : await ImagePicker.requestMediaLibraryPermissionsAsync();
 
-        if (source === 'ocr') {
-            if (!amountDigits) {
-                setAmountDigits('400000');
+                if (!permission.granted) {
+                    notifyAlert(
+                        useCamera ? 'Izin Kamera Diperlukan' : 'Izin Galeri Diperlukan',
+                        useCamera
+                            ? 'Aktifkan izin kamera pada pengaturan perangkat untuk memfoto struk transaksi.'
+                            : 'Aktifkan izin akses galeri foto untuk memilih bukti struk transaksi.'
+                    );
+                    return;
+                }
             }
-            if (!note.trim()) {
-                setNote('Belanja bulanan supermarket');
+
+            const pickerOptions: ImagePicker.ImagePickerOptions = {
+                mediaTypes: ['images'],
+                allowsEditing: Platform.OS !== 'web',
+                quality: 0.75,
+            };
+
+            const result = useCamera
+                ? await ImagePicker.launchCameraAsync(pickerOptions)
+                : await ImagePicker.launchImageLibraryAsync(pickerOptions);
+
+            if (result.canceled || !result.assets?.length) {
+                return;
             }
-            Alert.alert(
-                'Smart OCR Aktif',
-                'Struk berhasil dipindai dan data nominal/catatan telah disesuaikan secara otomatis.'
+
+            const now = new Date();
+            const hh = String(now.getHours()).padStart(2, '0');
+            const mm = String(now.getMinutes()).padStart(2, '0');
+
+            const attachment = buildReceiptAttachment(result.assets[0], source, `${hh}:${mm}`);
+            setReceipt(attachment);
+
+            if (source === 'ocr') {
+                if (!amountDigits) {
+                    setAmountDigits('400000');
+                }
+                if (!note.trim()) {
+                    setNote('Belanja bulanan supermarket');
+                }
+                notifyAlert(
+                    'Smart OCR Aktif',
+                    'Foto struk berhasil dilampirkan dan nominal/catatan contoh telah terisi. Periksa kembali sebelum menyimpan.'
+                );
+            }
+        } catch (error: any) {
+            notifyAlert(
+                'Gagal Memuat Gambar',
+                error?.message || 'Terjadi kesalahan saat mengambil gambar struk transaksi.'
             );
+        } finally {
+            setPickingReceipt(false);
         }
+    };
+
+    const handleRemoveReceipt = () => {
+        notifyAlert('Hapus Struk', 'Hapus lampiran bukti struk dari transaksi ini?', [
+            { text: 'Batal', style: 'cancel' },
+            { text: 'Hapus', style: 'destructive', onPress: () => setReceipt(null) },
+        ]);
     };
 
     const handleSelectDayOffset = (daysAgo: number) => {
@@ -229,12 +294,12 @@ export default function TransaksiFormScreen() {
 
     const handleContinuePress = () => {
         if (numericAmount <= 0) {
-            Alert.alert('Nominal Wajib Diisi', 'Masukkan nominal transaksi lebih dari Rp 0 terlebih dahulu.');
+            notifyAlert('Nominal Wajib Diisi', 'Masukkan nominal transaksi lebih dari Rp 0 terlebih dahulu.');
             return;
         }
 
         if (!isCashIn && numericAmount > selectedWallet.balance) {
-            Alert.alert(
+            notifyAlert(
                 'Saldo Tidak Mencukupi',
                 `Saldo ${selectedWallet.name} (${formatRupiah(selectedWallet.balance)}) kurang dari nominal pengeluaran (${formatRupiah(numericAmount)}). Tetap lanjutkan?`,
                 [
@@ -249,6 +314,9 @@ export default function TransaksiFormScreen() {
     };
 
     const handleConfirmTransaction = async () => {
+        let uploadedStoragePath: string | null = null;
+        let bucketMissing = false;
+
         try {
             setConfirmModalVisible(false);
             setLoading(true);
@@ -259,32 +327,66 @@ export default function TransaksiFormScreen() {
                 : Math.max(0, selectedWallet.balance - numericAmount);
 
             if (isRemoteWallet) {
+                let activeUserId = user?.id ?? null;
+                if (!activeUserId) {
+                    const { data: authData } = await supabase.auth.getUser();
+                    activeUserId = authData.user?.id ?? null;
+                }
+
+                let receiptNameValue: string | null = null;
+                if (receipt) {
+                    if (!activeUserId) {
+                        throw new Error('Sesi login tidak ditemukan. Silakan login ulang sebelum mengunggah struk.');
+                    }
+                    const uploadResult = await uploadReceiptToStorage(activeUserId, receipt);
+                    uploadedStoragePath = uploadResult.storagePath;
+                    receiptNameValue = uploadResult.receiptNameValue;
+                    bucketMissing = uploadResult.bucketMissing;
+                }
+
+                const dompetIdValue = /^\d+$/.test(selectedWallet.id)
+                    ? Number(selectedWallet.id)
+                    : selectedWallet.id;
+
                 const { error: txError } = await supabase.from('transaksi').insert([
                     {
-                        user_id: user?.id ?? null,
-                        dompet_id: selectedWallet.id,
+                        user_id: activeUserId,
+                        dompet_id: dompetIdValue,
                         type: transactionType,
                         amount: numericAmount,
                         method: selectedChannel.label,
                         note: note.trim() || (isCashIn ? 'Pemasukan Kas' : 'Pengeluaran Kas'),
                         transaction_at: transactionDate.toISOString(),
-                        receipt_name: receipt?.name ?? null,
+                        receipt_name: receiptNameValue,
                     },
                 ]);
 
-                if (!txError) {
-                    await supabase
-                        .from('dompet')
-                        .update({ balance: nextBalance })
-                        .eq('id', selectedWallet.id);
-                } else {
-                    console.log('Info simpan transaksi:', txError.message);
+                if (txError) {
+                    if (uploadedStoragePath) {
+                        await removeReceiptFromStorage(uploadedStoragePath);
+                    }
+                    throw new Error(`Gagal menyimpan transaksi: ${txError.message}`);
+                }
+
+                const { error: balanceError } = await supabase
+                    .from('dompet')
+                    .update({ balance: nextBalance })
+                    .eq('id', dompetIdValue);
+
+                if (balanceError) {
+                    console.warn('Info update saldo dompet:', balanceError.message);
                 }
             }
 
-            Alert.alert(
+            const receiptStatusNote = receipt
+                ? bucketMissing
+                    ? ' (nama struk tercatat; aktifkan migration bucket "struk" untuk unggah file gambar)'
+                    : ' beserta bukti struknya'
+                : '';
+
+            notifyAlert(
                 'Transaksi Berhasil',
-                `${isCashIn ? 'Cash In (Masuk)' : 'Cash Out (Keluar)'} sebesar ${formatRupiah(numericAmount)} melalui ${selectedChannel.label} telah dicatat.`,
+                `${isCashIn ? 'Cash In (Masuk)' : 'Cash Out (Keluar)'} sebesar ${formatRupiah(numericAmount)} melalui ${selectedChannel.label} telah dicatat${receiptStatusNote}.`,
                 [
                     {
                         text: 'OK',
@@ -299,7 +401,7 @@ export default function TransaksiFormScreen() {
                 ]
             );
         } catch (error: any) {
-            Alert.alert('Gagal Memproses', error?.message || 'Terjadi kesalahan saat menyimpan transaksi.');
+            notifyAlert('Gagal Memproses', error?.message || 'Terjadi kesalahan saat menyimpan transaksi.');
         } finally {
             setLoading(false);
         }
@@ -592,6 +694,7 @@ export default function TransaksiFormScreen() {
 
                             <TouchableOpacity
                                 onPress={() => handleAttachReceipt('ocr')}
+                                disabled={pickingReceipt}
                                 className="flex-row items-center gap-1"
                                 activeOpacity={0.7}
                             >
@@ -604,13 +707,26 @@ export default function TransaksiFormScreen() {
 
                         {receipt && (
                             <View className="bg-[#F2F4FB] rounded-[16px] p-3 flex-row items-center gap-3 mb-3">
-                                <View className="w-11 h-11 rounded-[10px] bg-white border border-slate-200 items-center justify-center shrink-0">
-                                    <MaterialCommunityIcons
-                                        name="receipt-text-outline"
-                                        size={22}
-                                        color="#3424CE"
-                                    />
-                                </View>
+                                <TouchableOpacity
+                                    onPress={() => setReceiptPreviewVisible(true)}
+                                    activeOpacity={0.8}
+                                    accessibilityLabel="Lihat foto struk"
+                                    className="w-12 h-12 rounded-[10px] bg-white border border-slate-200 items-center justify-center overflow-hidden shrink-0"
+                                >
+                                    {receipt.uri ? (
+                                        <Image
+                                            source={{ uri: receipt.uri }}
+                                            style={{ width: '100%', height: '100%' }}
+                                            contentFit="cover"
+                                        />
+                                    ) : (
+                                        <MaterialCommunityIcons
+                                            name="receipt-text-outline"
+                                            size={22}
+                                            color="#3424CE"
+                                        />
+                                    )}
+                                </TouchableOpacity>
 
                                 <View className="flex-1 min-w-0">
                                     <Text
@@ -620,7 +736,13 @@ export default function TransaksiFormScreen() {
                                         {receipt.name}
                                     </Text>
                                     <Text className="text-[11.5px] text-[#6B7280] mt-0.5">
-                                        {receipt.sizeLabel}
+                                        {formatReceiptFileSize(receipt.size)} •{' '}
+                                        {receipt.source === 'camera'
+                                            ? 'Kamera'
+                                            : receipt.source === 'gallery'
+                                              ? 'Galeri'
+                                              : 'Smart OCR'}{' '}
+                                        • {receipt.uploadedAt}
                                     </Text>
                                 </View>
 
@@ -630,14 +752,14 @@ export default function TransaksiFormScreen() {
                                         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                                         accessibilityLabel="Lihat struk"
                                     >
-                                        <Feather name="eye" size={19} color="#4B5563" />
+                                        <Feather name="eye" size={19} color="#3424CE" />
                                     </TouchableOpacity>
                                     <TouchableOpacity
-                                        onPress={() => setReceipt(null)}
+                                        onPress={handleRemoveReceipt}
                                         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                                         accessibilityLabel="Hapus struk"
                                     >
-                                        <Feather name="trash-2" size={19} color="#4B5563" />
+                                        <Feather name="trash-2" size={19} color="#DC2626" />
                                     </TouchableOpacity>
                                 </View>
                             </View>
@@ -646,6 +768,7 @@ export default function TransaksiFormScreen() {
                         <View className="flex-row gap-2.5">
                             <TouchableOpacity
                                 onPress={() => handleAttachReceipt('camera')}
+                                disabled={pickingReceipt}
                                 activeOpacity={0.75}
                                 className="flex-1 flex-row items-center justify-center gap-2 border border-[#E2E6F0] bg-white rounded-[14px] py-3"
                             >
@@ -657,6 +780,7 @@ export default function TransaksiFormScreen() {
 
                             <TouchableOpacity
                                 onPress={() => handleAttachReceipt('gallery')}
+                                disabled={pickingReceipt}
                                 activeOpacity={0.75}
                                 className="flex-1 flex-row items-center justify-center gap-2 border border-[#E2E6F0] bg-white rounded-[14px] py-3"
                             >
@@ -666,6 +790,10 @@ export default function TransaksiFormScreen() {
                                 </Text>
                             </TouchableOpacity>
                         </View>
+
+                        <Text className="mt-2.5 text-[11.5px] text-[#6B7280] text-center">
+                            Format JPG, PNG, atau WEBP (Maks. 5 MB) • Tersimpan aman ke Supabase Storage
+                        </Text>
                     </View>
                 </ScrollView>
 
@@ -938,6 +1066,9 @@ export default function TransaksiFormScreen() {
                             </TouchableOpacity>
                         </View>
                     </Pressable>
+                </Pressable>
+            </Modal>
+
             {/* Modal: Preview Struk */}
             <Modal
                 visible={receiptPreviewVisible}
@@ -962,17 +1093,43 @@ export default function TransaksiFormScreen() {
                             </TouchableOpacity>
                         </View>
 
-                        <View className="bg-[#F2F4FB] rounded-2xl p-5 items-center border border-dashed border-slate-300">
-                            <MaterialCommunityIcons
-                                name="receipt-text-check-outline"
-                                size={48}
-                                color="#3828D0"
-                            />
-                            <Text className="text-[14px] font-bold text-[#111827] mt-3 text-center">
+                        <View className="bg-[#F2F4FB] rounded-2xl p-4 items-center border border-dashed border-slate-300">
+                            {receipt?.uri ? (
+                                <Image
+                                    source={{ uri: receipt.uri }}
+                                    style={{
+                                        width: '100%',
+                                        aspectRatio:
+                                            receipt.width && receipt.height
+                                                ? Math.max(receipt.width / receipt.height, 0.55)
+                                                : 3 / 4,
+                                        maxHeight: 340,
+                                        borderRadius: 12,
+                                    }}
+                                    contentFit="contain"
+                                    accessibilityLabel="Preview gambar struk"
+                                />
+                            ) : (
+                                <MaterialCommunityIcons
+                                    name="receipt-text-check-outline"
+                                    size={48}
+                                    color="#3828D0"
+                                />
+                            )}
+                            <Text
+                                numberOfLines={1}
+                                className="text-[14px] font-bold text-[#111827] mt-3 text-center"
+                            >
                                 {receipt?.name}
                             </Text>
                             <Text className="text-[12px] text-[#6B7280] mt-1">
-                                {receipt?.sizeLabel} • Diunggah pukul {receipt?.uploadedAt}
+                                {formatReceiptFileSize(receipt?.size)} •{' '}
+                                {receipt?.source === 'camera'
+                                    ? 'Dari Kamera'
+                                    : receipt?.source === 'gallery'
+                                      ? 'Dari Galeri'
+                                      : 'Smart OCR'}{' '}
+                                • Pukul {receipt?.uploadedAt}
                             </Text>
                             <View className="mt-4 w-full border-t border-slate-300 pt-3 gap-1.5">
                                 <View className="flex-row justify-between">
@@ -990,16 +1147,24 @@ export default function TransaksiFormScreen() {
                             </View>
                         </View>
 
-                        <TouchableOpacity
-                            onPress={() => setReceiptPreviewVisible(false)}
-                            className="mt-4 bg-[#3828D0] rounded-full py-3 items-center"
-                        >
-                            <Text className="text-[14px] font-bold text-white">Tutup</Text>
-                        </TouchableOpacity>
+                        <View className="flex-row gap-2.5 mt-4">
+                            <TouchableOpacity
+                                onPress={() => {
+                                    setReceiptPreviewVisible(false);
+                                    void handleAttachReceipt('gallery');
+                                }}
+                                className="flex-1 border border-[#E2E6F0] rounded-full py-3 items-center"
+                            >
+                                <Text className="text-[14px] font-bold text-[#111827]">Ganti Foto</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                onPress={() => setReceiptPreviewVisible(false)}
+                                className="flex-1 bg-[#3828D0] rounded-full py-3 items-center"
+                            >
+                                <Text className="text-[14px] font-bold text-white">Tutup</Text>
+                            </TouchableOpacity>
+                        </View>
                     </Pressable>
-                </Pressable>
-            </Modal>
-
                 </Pressable>
             </Modal>
 
@@ -1065,6 +1230,17 @@ export default function TransaksiFormScreen() {
                                     </Text>
                                 </View>
                             )}
+                            <View className="flex-row justify-between items-center gap-4">
+                                <Text className="text-[13px] text-[#6B7280]">Bukti Struk</Text>
+                                <Text
+                                    numberOfLines={1}
+                                    className={`text-[13px] font-semibold text-right flex-1 ${
+                                        receipt ? 'text-[#0E7A50]' : 'text-[#94A3B8]'
+                                    }`}
+                                >
+                                    {receipt ? receipt.name : 'Tidak dilampirkan'}
+                                </Text>
+                            </View>
                             <View className="border-t border-slate-200 pt-3 flex-row justify-between items-center">
                                 <Text className="text-[14px] font-bold text-[#111827]">
                                     Total Nominal
