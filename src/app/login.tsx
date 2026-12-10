@@ -1,7 +1,7 @@
 import { LoadingUi, MyButton, MyTextInput } from "@/components";
 import { useRouter } from "expo-router";
 import React from "react";
-import { Alert, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Platform, ScrollView, StyleSheet, Text, View } from "react-native";
 import { supabase } from "../../lib/supabase";
 import { useAppDispatch } from "../store/hooks";
 import { setAuth } from "../store/slices/authSlice";
@@ -42,7 +42,12 @@ export default function LoginScreen() {
       router.replace("/(admin)/home");
     }catch(error:any){
       console.log('[onLoginPress]',error)
-      Alert.alert('Error', error.message)
+      const msg = error?.message || 'Login failed';
+      if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+        window.alert(`Error\n\n${msg}`);
+      } else {
+        Alert.alert('Error', msg);
+      }
     }finally{
       setLoading(false)
     }
@@ -84,7 +89,7 @@ export default function LoginScreen() {
           <MyButton
             text="Create new account"
             btnType='Secondary'
-            action={() => console.log("Sign up pressed")}/>
+            action={() => router.push("/register")}/>
         </View>
 
         <View style={styles.buttonBottomContainer}>
