@@ -119,7 +119,7 @@ export default function TransaksiFormScreen() {
     const router = useRouter();
     const insets = useSafeAreaInsets();
     const { user } = useAppSelector((state) => state.auth);
-    const params = useLocalSearchParams<{ type?: string }>();
+    const params = useLocalSearchParams<{ type?: string; dompetId?: string }>();
 
     const initialType: TransactionKind = params.type === 'in' ? 'in' : 'out';
 
@@ -151,7 +151,18 @@ export default function TransaksiFormScreen() {
 
         const loadWallets = async () => {
             try {
-                const { data, error } = await supabase.from('dompet').select('*');
+                let activeUserId = user?.id ?? null;
+                if (!activeUserId) {
+                    const { data: authData } = await supabase.auth.getUser();
+                    activeUserId = authData?.user?.id ?? null;
+                }
+
+                let query = supabase.from('dompet').select('*').order('id', { ascending: true });
+                if (activeUserId) {
+                    query = query.eq('userId', activeUserId);
+                }
+
+                const { data, error } = await query;
                 if (error) throw error;
                 if (isMounted && Array.isArray(data) && data.length > 0) {
                     const mapped: WalletOption[] = data.map((item: any, index: number) => ({
@@ -162,7 +173,10 @@ export default function TransaksiFormScreen() {
                         cardcolor: item.cardcolor,
                     }));
                     setWallets(mapped);
-                    setSelectedWallet(mapped[0]);
+                    const matched = params.dompetId
+                        ? mapped.find((w) => w.id === String(params.dompetId))
+                        : undefined;
+                    setSelectedWallet(matched ?? mapped[0]);
                 }
             } catch (error) {
                 console.log('Load dompet fallback:', error);
@@ -173,7 +187,7 @@ export default function TransaksiFormScreen() {
         return () => {
             isMounted = false;
         };
-    }, []);
+    }, [params.dompetId, user?.id]);
 
     const numericAmount = useMemo(() => {
         if (!amountDigits) return 0;
@@ -334,32 +348,78 @@ export default function TransaksiFormScreen() {
                 }
 
                 let receiptNameValue: string | null = null;
-                if (receipt) {
-                    if (!activeUserId) {
-                        throw new Error('Sesi login tidak ditemukan. Silakan login ulang sebelum mengunggah struk.');
+                if (receipt && activeUserId) {
+                    try {
+                        const uploadResult = await uploadReceiptToStorage(activeUserId, receipt);
+                        uploadedStoragePath = uploadResult.storagePath;
+                        receiptNameValue = uploadResult.receiptNameValue;
+                        bucketMissing = uploadResult.bucketMissing;
+                    } catch (uploadErr: any) {
+                        console.warn('Info upload struk (opsional):', uploadErr?.message || uploadErr);
+                        bucketMissing = true;
                     }
-                    const uploadResult = await uploadReceiptToStorage(activeUserId, receipt);
-                    uploadedStoragePath = uploadResult.storagePath;
-                    receiptNameValue = uploadResult.receiptNameValue;
-                    bucketMissing = uploadResult.bucketMissing;
                 }
 
                 const dompetIdValue = /^\d+$/.test(selectedWallet.id)
                     ? Number(selectedWallet.id)
                     : selectedWallet.id;
 
-                const { error: txError } = await supabase.from('transaksi').insert([
-                    {
-                        user_id: activeUserId,
-                        dompet_id: dompetIdValue,
-                        type: transactionType,
-                        amount: numericAmount,
-                        method: selectedChannel.label,
-                        note: note.trim() || (isCashIn ? 'Pemasukan Kas' : 'Pengeluaran Kas'),
-                        transaction_at: transactionDate.toISOString(),
-                        receipt_name: receiptNameValue,
-                    },
-                ]);
+                const dbMethod = selectedChannel.id === 'tunai' ? 'CASH' : 'CASHLESS';
+                const descriptionText = note.trim()
+                    ? `${selectedChannel.label} • ${note.trim()}`
+                    : `${selectedChannel.label} (${isCashIn ? 'Cash In' : 'Cash Out'})`;
+
+                const typeCandidates = isCashIn
+                    ? ['IN', 'in', 'CASH_IN', 'INCOME', 'CREDIT']
+                    : ['OUT', 'out', 'CASH_OUT', 'EXPENSE', 'DEBIT'];
+                let typeAttemptIndex = 0;
+
+                const insertPayload: Record<string, any> = {
+                    user_id: activeUserId,
+                    dompet_id: dompetIdValue,
+                    type: typeCandidates[0],
+                    amount: numericAmount,
+                    method: dbMethod,
+                    description: descriptionText,
+                };
+
+                if (receiptNameValue) {
+                    insertPayload.receipt_name = receiptNameValue;
+                }
+
+                let txError: any = null;
+                for (let attempt = 0; attempt < 10; attempt++) {
+                    const res = await supabase.from('transaksi').insert([insertPayload]);
+                    txError = res.error;
+                    if (!txError) break;
+
+                    if (
+                        /transaksi_type_check/i.test(txError.message ?? '') &&
+                        typeAttemptIndex + 1 < typeCandidates.length
+                    ) {
+                        typeAttemptIndex += 1;
+                        insertPayload.type = typeCandidates[typeAttemptIndex];
+                        continue;
+                    }
+
+                    const missingColMatch = txError.message?.match(
+                        /Could not find the '([^']+)' column of 'transaksi'/i
+                    );
+                    if (missingColMatch?.[1] && missingColMatch[1] in insertPayload) {
+                        delete insertPayload[missingColMatch[1]];
+                        continue;
+                    }
+
+                    const notNullMatch = txError.message?.match(
+                        /null value in column "([^"]+)" of relation "transaksi" violates not-null constraint/i
+                    );
+                    if (notNullMatch?.[1] && !(notNullMatch[1] in insertPayload)) {
+                        insertPayload[notNullMatch[1]] = descriptionText;
+                        continue;
+                    }
+
+                    break;
+                }
 
                 if (txError) {
                     if (uploadedStoragePath) {
@@ -676,8 +736,6 @@ export default function TransaksiFormScreen() {
                         </View>
                     </View>
 
-
-
                     {/* 6. Bukti Transaksi / Struk */}
                     <View style={styles.cardShadow} className="bg-white rounded-[20px] p-4">
                         <View className="flex-row items-center justify-between mb-3">
@@ -985,6 +1043,7 @@ export default function TransaksiFormScreen() {
                     </Pressable>
                 </Pressable>
             </Modal>
+
             {/* Modal: Tanggal & Waktu */}
             <Modal
                 visible={dateModalVisible}
@@ -1167,7 +1226,6 @@ export default function TransaksiFormScreen() {
                     </Pressable>
                 </Pressable>
             </Modal>
-
 
             {/* Modal: Konfirmasi Transaksi */}
             <Modal

@@ -43,10 +43,11 @@ function RootNavigation() {
     if (isLoading) return;
 
     const inAuthGroup = segments[0] === "(admin)" || segments[0] === "transaksi";
+    const inPublicAuthRoute = segments[0] === "login" || segments[0] === "register";
 
     if (isAuthenticated && !inAuthGroup) {
       router.replace("/(admin)/home");
-    } else if (!isAuthenticated && inAuthGroup) {
+    } else if (!isAuthenticated && !inPublicAuthRoute) {
       router.replace("/login");
     }
   }, [isAuthenticated, isLoading, segments]);
